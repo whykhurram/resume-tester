@@ -13,6 +13,7 @@ import io
 import json
 import os
 import re
+import time
 
 import streamlit as st
 from docx import Document
@@ -25,6 +26,9 @@ from pypdf import PdfReader
 # Config
 # --------------------------------------------------------------------------- #
 DEFAULT_MODEL = "gemini-3.8-flash"  # override with GEMINI_MODEL secret / env var
+# Resilience: retry transient Gemini errors, then fall back to other Flash models
+FALLBACK_MODELS = ["gemini-3.6-flash", "gemini-3.5-flash"]
+RETRY_DELAYS = (2, 5)  # seconds to wait before 2nd and 3rd attempt on the same model
 MAX_FILE_MB = 5
 MAX_RESUME_CHARS = 30_000
 MAX_JD_CHARS = 10_000
@@ -223,7 +227,21 @@ def parse_analysis(response) -> Analysis:
     return Analysis.model_validate(json.loads(raw))
 
 
-def analyse_resume(api_key: str, model: str, resume_text: str, job_description: str, checks) -> Analysis:
+def _is_transient(exc: Exception) -> bool:
+    """Temporary server-side trouble: worth retrying the same model."""
+    code = getattr(exc, "code", None)
+    status = str(getattr(exc, "status", "") or "").upper()
+    return code in (500, 502, 503, 504) or status in ("UNAVAILABLE", "INTERNAL", "DEADLINE_EXCEEDED")
+
+
+def _worth_fallback(exc: Exception) -> bool:
+    """Problems that another model may not have: overload, per-model quota, model missing."""
+    code = getattr(exc, "code", None)
+    status = str(getattr(exc, "status", "") or "").upper()
+    return _is_transient(exc) or code in (404, 429) or status in ("NOT_FOUND", "RESOURCE_EXHAUSTED")
+
+
+def _generate_once(api_key: str, model: str, prompt: str) -> Analysis:
     client = get_client(api_key)
     config_kwargs = dict(
         system_instruction=SYSTEM_INSTRUCTION,
@@ -235,13 +253,36 @@ def analyse_resume(api_key: str, model: str, resume_text: str, job_description: 
     match = re.match(r"gemini-(\d+)", model)
     if match and int(match.group(1)) >= 3:
         config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="low")
-    config = types.GenerateContentConfig(**config_kwargs)
     response = client.models.generate_content(
         model=model,
-        contents=build_prompt(resume_text, job_description, checks),
-        config=config,
+        contents=prompt,
+        config=types.GenerateContentConfig(**config_kwargs),
     )
     return parse_analysis(response)
+
+
+def analyse_resume(api_key: str, model: str, resume_text: str, job_description: str, checks) -> tuple[Analysis, str]:
+    """Analyse with retries (transient errors) and model fallback. Returns (analysis, model_actually_used)."""
+    prompt = build_prompt(resume_text, job_description, checks)
+    candidates = [model] + [m for m in FALLBACK_MODELS if m != model]
+    last_exc: Exception | None = None
+
+    for idx, candidate in enumerate(candidates):
+        for attempt in range(len(RETRY_DELAYS) + 1):
+            try:
+                return _generate_once(api_key, candidate, prompt), candidate
+            except Exception as exc:  # noqa: BLE001 - classify below
+                last_exc = exc
+                if _is_transient(exc) and attempt < len(RETRY_DELAYS):
+                    time.sleep(RETRY_DELAYS[attempt])
+                    continue
+                break  # give up on this model
+        # Only move on to the next model for errors a different model might not have.
+        # Key problems (400/401/403) would fail on every model, so stop immediately.
+        if last_exc is None or not _worth_fallback(last_exc) or idx == len(candidates) - 1:
+            break
+    assert last_exc is not None
+    raise last_exc
 
 
 def friendly_error(exc: Exception) -> str:
@@ -450,19 +491,22 @@ def main() -> None:
         # Cache per (resume, JD, model) so re-clicking doesn't burn API quota
         cache_key = hashlib.sha256((resume_text + "\x00" + job_description + "\x00" + model).encode()).hexdigest()
         cache = st.session_state.setdefault("analysis_cache", {})
-        analysis = cache.get(cache_key)
-        if analysis is None:
-            with st.spinner("Analysing your resume with Gemini..."):
+        cached = cache.get(cache_key)
+        if cached is None:
+            with st.spinner("Analysing your resume with Gemini (retrying automatically if it's busy)..."):
                 try:
-                    analysis = analyse_resume(api_key, model.strip(), resume_text, job_description, checks)
+                    cached = analyse_resume(api_key, model.strip(), resume_text, job_description, checks)
                 except Exception as exc:
                     st.error(friendly_error(exc))
                     return
-            cache[cache_key] = analysis
+            cache[cache_key] = cached
+        analysis, model_used = cached
 
         # Persist so results survive reruns (e.g. clicking the download button)
         st.session_state["last_result"] = {
             "analysis": analysis,
+            "model_used": model_used,
+            "requested_model": model.strip(),
             "rule_score": rule_score,
             "checks": checks,
             "resume_text": resume_text,
@@ -473,6 +517,10 @@ def main() -> None:
         st.info("Upload a resume and click **Analyse resume**.")
         return
 
+    if result["model_used"] != result["requested_model"]:
+        st.warning(f"'{result['requested_model']}' was unavailable or overloaded, so this analysis used "
+                   f"'{result['model_used']}' instead.")
+    st.caption(f"Analysed with {result['model_used']}")
     overall, cats = compute_scores(result["analysis"], result["rule_score"])
     render_results(result["analysis"], overall, cats, result["rule_score"], result["checks"])
 
